@@ -8,12 +8,20 @@ import CreateTagModal from '@/components/CreateTagModal';
 import {useTour} from '@/hooks/useTour';
 import {APP_CONFIG} from '@/config/version';
 import {apiRequest} from '@/utils/api';
+import {REGION_LOADING_HINT, SOURCE_PLATFORM_BADGES} from '@/utils/constants';
+import {useRegion} from '@/utils/regionContext';
 import {validateRepositoryName, getValidationHint} from '@/utils/validation';
+
+// 记住"不再提示访问密钥强度"，避免每次登录都唠叨
+const KEY_WARNING_DISMISSED = 'accessKeyWarningDismissed';
 
 export default function HomePage() {
     const [key, setKey] = useState('');
     const [isAuth, setIsAuth] = useState(false);
     const [error, setError] = useState('');
+    // 密钥强度只提醒、不阻断；关掉之后不再提示
+    const [keyWarning, setKeyWarning] = useState('');
+    const [warningDismissed, setWarningDismissed] = useState(false);
     const [loading, setLoading] = useState(true);
     const [repositories, setRepositories] = useState(null);
     const [currentPage, setCurrentPage] = useState(1);
@@ -21,6 +29,11 @@ export default function HomePage() {
     const [totalPages, setTotalPages] = useState(1);
     const [searchKey, setSearchKey] = useState('');
     const [searchTimeout, setSearchTimeout] = useState(null);
+    const [accessFilter, setAccessFilter] = useState('');
+    const [sourceFilter, setSourceFilter] = useState('');
+    // 各仓库的转存来源平台（{ '命名空间/仓库': 'docker.io'|'ghcr.io'|'mixed' }），
+    // 列表徽章用；手动 push 的仓库不在记录里，不显示徽章
+    const [sourcePlatformMap, setSourcePlatformMap] = useState(null);
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [newRepoName, setNewRepoName] = useState('');
     const [repoNameValidation, setRepoNameValidation] = useState({isValid: true, error: null});
@@ -28,6 +41,9 @@ export default function HomePage() {
     const [verifying, setVerifying] = useState(false);
     const [fetchNameSpacesIng, setFetchNameSpacesIng] = useState(false);
     const [namespaces, setNamespaces] = useState([]);
+    // 命名空间列表在一次页面访问期间不会变（只有 /namespaces 页面能改它，
+    // 而那需要离开本页、回来时组件已重新挂载），取到过就不必每次开弹窗都再要一遍
+    const [namespacesLoaded, setNamespacesLoaded] = useState(false);
     const [selectedNamespace, setSelectedNamespace] = useState('');
     const [deletingRepo, setDeletingRepo] = useState(null);
     const [deleteConfirm, setDeleteConfirm] = useState({
@@ -36,31 +52,42 @@ export default function HomePage() {
     });
     const [selectedRepo, setSelectedRepo] = useState(null);
     const [createTagRepo, setCreateTagRepo] = useState(null);
-    const {startTour, shouldShowTour} = useTour('home');
-    const [showTour, setShowTour] = useState(false);
+    const {startTour} = useTour('home');
+    const {regionReady} = useRegion();
 
     useEffect(() => {
-        setIsAuth(isAuthenticated());
-        setLoading(false);
+        const authed = isAuthenticated();
+        setIsAuth(authed);
+        // 已登录时先不关 loading：等区域确定、取数完成后再关。
+        // 否则会先拿服务端默认区域拉一遍列表，区域定了还得再拉一遍
+        if (!authed) setLoading(false);
     }, []);
 
     useEffect(() => {
-        if (isAuth) {
+        if (isAuth && regionReady) {
             fetchRepositories(currentPage);
         }
-    }, [isAuth, currentPage, pageSize]);
+    }, [isAuth, regionReady, currentPage, pageSize, accessFilter, sourceFilter]);
+
+    const fetchSourcePlatforms = async () => {
+        try {
+            const response = await apiRequest('/api/github/source-platforms');
+            const data = await response.json();
+            if (data.success) setSourcePlatformMap(data.data.platforms || {});
+        } catch {
+            // 徽章是辅助信息，拿不到就静默没有
+        }
+    };
 
     useEffect(() => {
-        if (isAuth && shouldShowTour) {
-            startTour();
-        }
-    }, [isAuth, shouldShowTour]);
+        if (isAuth && regionReady) fetchSourcePlatforms();
+    }, [isAuth, regionReady]);
 
     const fetchRepositories = async (page, search = searchKey) => {
         setLoading(true);
         setError("");
         try {
-            const response = await apiRequest(`/api/swr/repositories?page=${page}&pageSize=${pageSize}&searchKey=${encodeURIComponent(search)}`);
+            const response = await apiRequest(`/api/swr/repositories?page=${page}&pageSize=${pageSize}&access=${encodeURIComponent(accessFilter)}&source=${encodeURIComponent(sourceFilter)}&searchKey=${encodeURIComponent(search)}`);
             const data = await response.json();
             if (data.success) {
                 setRepositories(data);
@@ -79,6 +106,7 @@ export default function HomePage() {
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
+        setKeyWarning('');
         setVerifying(true)
         try {
             const response = await fetch('/api/verify-key', {
@@ -91,9 +119,19 @@ export default function HomePage() {
 
             const data = await response.json();
 
+            if (response.status === 429) {
+                setError(data.message || '尝试过于频繁，请稍后再试');
+                return;
+            }
+
             if (data.success) {
                 setAccessKey(key);
                 setIsAuth(true);
+
+                if (data.keyWarning) {
+                    setKeyWarning(data.keyWarning);
+                    setWarningDismissed(localStorage.getItem(KEY_WARNING_DISMISSED) === 'true');
+                }
 
                 // 检查是否首次访问首页
                 const hasSeenTour = localStorage.getItem(`tour_home`);
@@ -113,6 +151,24 @@ export default function HomePage() {
         }
     };
 
+    // 列表取数统一由下面 currentPage/pageSize 的 effect 驱动。
+    // 页码变了就只改状态、由 effect 去请求；页码没变（effect 不会重跑）才在这里手动刷。
+    // 否则"搜索并跳回第一页"会变成两次一模一样的请求，而"只清空搜索词"会一次都不发
+    const fetchAtPage = (page, search = searchKey) => {
+        // 注意：这里要按"目标值 vs 当前值"判断，不能直接读 searchKey —— setState 之后
+        // 闭包里的 searchKey 还是旧值，会判断成"页码也没变"从而什么都不做
+        const pageChanged = page !== currentPage;
+        if (search !== searchKey) {
+            setSearchKey(search);
+        }
+
+        if (pageChanged) {
+            setCurrentPage(page);
+            return;
+        }
+        fetchRepositories(page, search);
+    };
+
     const handlePageChange = (page) => {
         setCurrentPage(page);
     };
@@ -128,18 +184,27 @@ export default function HomePage() {
         setSearchKey(value);
     };
 
+    // 筛选变更：回第一页，由上面的 effect 统一发起请求（与 pageSize 同一模式）
+    const handleAccessFilterChange = (e) => {
+        setAccessFilter(e.target.value);
+        setCurrentPage(1);
+    };
+
+    const handleSourceFilterChange = (e) => {
+        setSourceFilter(e.target.value);
+        setCurrentPage(1);
+    };
+
     // 新增处理回车事件的函数
     const handleKeyPress = (e) => {
         if (e.key === 'Enter') {
-            fetchRepositories(1, searchKey); // 触发搜索
-            setCurrentPage(1); // 重置到第一页
+            fetchAtPage(1); // 触发搜索并回到第一页
         }
     };
 
     // 新增处理搜索的函数
     const handleSearchClick = () => {
-        fetchRepositories(1, searchKey); // 触发搜索
-        setCurrentPage(1); // 重置到第一页
+        fetchAtPage(1); // 触发搜索并回到第一页
     };
 
     const fetchNamespaces = async () => {
@@ -149,6 +214,7 @@ export default function HomePage() {
 
             if (data.success) {
                 setNamespaces(data.data.namespaces || []);
+                setNamespacesLoaded(true);
                 // 如果有命名空间，默认选中第一个
                 if (data.data.namespaces && data.data.namespaces.length > 0) {
                     setSelectedNamespace(data.data.namespaces[0].name);
@@ -163,6 +229,8 @@ export default function HomePage() {
 
     const handleOpenCreateModal = async () => {
         setShowCreateModal(true);
+        // 已经取到过就直接用，失败过（namespacesLoaded 仍为 false）才重试
+        if (namespacesLoaded) return;
         setFetchNameSpacesIng(true)
         await fetchNamespaces();
     };
@@ -218,8 +286,8 @@ export default function HomePage() {
                 setShowCreateModal(false);
                 setNewRepoName('');
                 setSelectedNamespace('');
-                // 刷新列表
-                await fetchRepositories(currentPage);
+                // 列表按更新时间倒序，新建的镜像在第一页；停在原来的页上会看不到它
+                fetchAtPage(1);
             } else {
                 setError("创建仓库失败：" + data.error);
                 setShowCreateModal(false);
@@ -228,7 +296,8 @@ export default function HomePage() {
             setError('创建仓库失败');
         } finally {
             setCreating(false);
-            setLoading(false);
+            // 列表的 loading 由 fetchRepositories 自己管，这里不再插手
+            // （否则会在请求还没回来时就把 loading 关掉）
         }
     };
 
@@ -313,18 +382,24 @@ export default function HomePage() {
     };
 
 
-    const handleCloseCreateTagModal = async (repo) => {
+    // 关闭弹窗时只有真的改过数据才刷新列表：单纯"查看标签"或"打开新增标签又取消"
+    // 不产生任何数据变化，没必要再请求一次（还会让整页闪一次 loading）
+    const handleCloseCreateTagModal = ({changed} = {}) => {
         setCreateTagRepo(null);
-        await fetchRepositories(currentPage);
+        if (changed) fetchRepositories(currentPage);
     }
 
-    const handleCloseTagListModal = async (repo) => {
+    const handleCloseTagListModal = ({changed} = {}) => {
         setSelectedRepo(null);
         setSelectedNamespace("")
-        await fetchRepositories(currentPage);
+        if (changed) fetchRepositories(currentPage);
     }
 
-    if (loading) {
+    // 已登录时要等区域确定、并且首屏数据到位，期间统一按 loading 处理。
+    // 否则登录那一刻会先渲染出空表格（"暂无镜像数据"），看着像卡住或异常
+    const waitingForFirstLoad = isAuth && (!regionReady || (!repositories && !error));
+
+    if (loading || waitingForFirstLoad) {
         return (
             <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
                 <Navigation/>
@@ -334,7 +409,9 @@ export default function HomePage() {
                             <div className="flex flex-col items-center">
                                 <div
                                     className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 dark:border-blue-500 mb-4"></div>
-                                <p className="text-gray-500 dark:text-gray-400">正在加载镜像仓库...</p>
+                                <p className="text-gray-500 dark:text-gray-400">
+                                    {regionReady ? '正在加载镜像仓库...' : REGION_LOADING_HINT}
+                                </p>
                             </div>
                         </div>
                     </div>
@@ -343,11 +420,34 @@ export default function HomePage() {
         );
     }
 
+    const dismissKeyWarning = () => {
+        setWarningDismissed(true);
+        localStorage.setItem(KEY_WARNING_DISMISSED, 'true');
+    };
+
     if (isAuth) {
         return (
             <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
                 <Navigation/>
                 <div className="container mx-auto p-4 mt-0">
+                    {keyWarning && !warningDismissed && (
+                        <div
+                            className="mb-4 flex items-start justify-between gap-4 rounded-md border border-yellow-300 bg-yellow-50 px-4 py-3 text-sm text-yellow-800 dark:border-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-200">
+                            <div>
+                                <span className="font-medium">访问密钥强度提醒：</span>
+                                {keyWarning}。可以用
+                                <code className="mx-1 rounded bg-yellow-100 px-1 dark:bg-yellow-900/50">openssl rand -hex 32</code>
+                                生成一个随机串替换。
+                            </div>
+                            <button
+                                type="button"
+                                onClick={dismissKeyWarning}
+                                className="shrink-0 hover:underline"
+                            >
+                                不再提示
+                            </button>
+                        </div>
+                    )}
                     <div className="bg-white dark:bg-gray-800 rounded-lg shadow-md p-6">
                         <div className="flex justify-between items-center mb-6">
                             <div className="flex items-center space-x-4">
@@ -361,6 +461,26 @@ export default function HomePage() {
                                 >
                                     创建镜像
                                 </button>
+                                <select
+                                    value={accessFilter}
+                                    onChange={handleAccessFilterChange}
+                                    title="按公开/私有筛选"
+                                    className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md focus:outline-none focus:ring-blue-500 bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm"
+                                >
+                                    <option value="">全部</option>
+                                    <option value="public">公开</option>
+                                    <option value="private">私有</option>
+                                </select>
+                                <select
+                                    value={sourceFilter}
+                                    onChange={handleSourceFilterChange}
+                                    title="按转存来源平台筛选"
+                                    className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md focus:outline-none focus:ring-blue-500 bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm"
+                                >
+                                    <option value="">全部来源</option>
+                                    <option value="docker.io">Docker Hub</option>
+                                    <option value="ghcr.io">GHCR</option>
+                                </select>
                                 <div className="relative">
                                     <input
                                         id="search-image"
@@ -374,8 +494,7 @@ export default function HomePage() {
                                     {searchKey && (
                                         <button
                                             onClick={() => {
-                                                setSearchKey('');
-                                                fetchRepositories(1, '');
+                                                fetchAtPage(1, '');
                                             }}
                                             className="absolute right-8 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-700"
                                             title="清除搜索"
@@ -499,6 +618,16 @@ export default function HomePage() {
                                                     >
                                                         {`${repo.namespace}/${repo.name}`}
                                                     </button>
+                                                    {(() => {
+                                                        const p = sourcePlatformMap && sourcePlatformMap[`${repo.namespace}/${repo.name}`];
+                                                        const badge = p && SOURCE_PLATFORM_BADGES[p];
+                                                        if (!badge) return null;
+                                                        return (
+                                                            <span className={`ml-2 px-1.5 py-0.5 text-[10px] rounded align-middle whitespace-nowrap ${badge.className}`}>
+                                                                {badge.label}
+                                                            </span>
+                                                        );
+                                                    })()}
                                                 </td>
                                                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
                                                     {repo.num_images}
@@ -755,17 +884,16 @@ export default function HomePage() {
                 {/* 标签列表模态框 */}
                 <TagListModal
                     isOpen={!!selectedRepo}
-                    onClose={() => handleCloseTagListModal()}
+                    onClose={handleCloseTagListModal}
                     repoName={selectedRepo}
                     namespace={selectedNamespace}
-                    username={process.env.NEXT_PUBLIC_HUAWEICLOUD_USERNAME}
                 />
 
                 {/* 新增标签模态框 */}
                 {createTagRepo && (
                     <CreateTagModal
                         isOpen={!!createTagRepo}
-                        onClose={() => handleCloseCreateTagModal()}
+                        onClose={handleCloseCreateTagModal}
                         repoName={createTagRepo.name}
                         namespace={createTagRepo.namespace}
                     />

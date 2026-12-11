@@ -1,10 +1,27 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import Modal from '@/components/Modal';
 import ConfirmModal from '@/components/ConfirmModal';
-import {SWR_CONSTANTS} from '@/utils/constants';
+import {SWR_CONSTANTS, SOURCE_PLATFORM_BADGES} from '@/utils/constants';
 import {apiRequest} from '@/utils/api';
+import {getEffectiveRegion} from '@/utils/currentRegion';
 
-export default function TagListModal({isOpen, onClose, repoName, namespace, username: defaultUsername}) {
+// 把来源镜像地址转成浏览器能打开的页面；不认识的来源返回 null（标签保持纯文本）
+const buildSourceUrl = (source) => {
+    const match = /^([^/]+)\/(.+):([^:]+)$/.exec(source || '');
+    if (!match) return null;
+    const [, registry, repoPath, tag] = match;
+    if (registry === 'docker.io') {
+        // Docker Hub 实际的标签详情页是 /layers/{命名空间}/{仓库}/{标签}/images
+        return `https://hub.docker.com/layers/${repoPath}/${tag}/images`;
+    }
+    if (registry === 'ghcr.io') {
+        // GHCR 没有稳定的单标签页，落到包页面
+        return `https://github.com/${repoPath}/pkgs/container/${repoPath.split('/').pop()}`;
+    }
+    return null;
+};
+
+export default function TagListModal({isOpen, onClose, repoName, namespace}) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [tags, setTags] = useState(null);
@@ -20,27 +37,75 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
         repoName: null
     });
     const [searchKey, setSearchKey] = useState('');
-    const [username, setUsername] = useState(defaultUsername || '');
-    const [server, setServer] = useState('');
+    const [loginCommand, setLoginCommand] = useState('');
+    const [showLoginCommand, setShowLoginCommand] = useState(false);
     const [currentRegion, setCurrentRegion] = useState('');
+    // 各标签的转存来源（{ [tag]: 源地址 }），用于把标签名链回原始页面；
+    // 查不到的标签（手动 push、记录过期）保持纯文本
+    const [tagSources, setTagSources] = useState(null);
+    // 本弹窗里唯一会改数据的是"删除标签"（仓库的标签数会变）。
+    // 只查看标签就关闭时，父页面不该再拉一次仓库列表
+    const changedRef = useRef(false);
+
+    // 关闭时把"这次改没改数据"带回去，让父页面决定要不要刷新
+    const handleClose = () => {
+        onClose?.({changed: changedRef.current});
+    };
 
     useEffect(() => {
-        if (isOpen) {
-            const region = localStorage.getItem(SWR_CONSTANTS.CURRENT_REGION_KEY) || 'cn-north-4';
-            setCurrentRegion(region);
-            setServer(`swr.${region}.myhuaweicloud.com`);
+        if (!isOpen) return;
 
-            if (defaultUsername && defaultUsername.includes('@')) {
-                const parts = defaultUsername.split('@');
-                const newUsername = `${region}@${parts[1]}`;
-                setUsername(newUsername);
-            } else {
-                setUsername(defaultUsername || '');
-            }
+        const region = getEffectiveRegion() || SWR_CONSTANTS.DEFAULT_REGION;
+        setCurrentRegion(region);
+
+        // 登录凭据由服务端根据 AK/SK 推导后下发，避免把 AK 打包进浏览器
+        let cancelled = false;
+        apiRequest('/api/swr/docker-login')
+            .then((response) => response.json())
+            .then((data) => {
+                if (!cancelled && data.success) {
+                    setLoginCommand(data.data.command);
+                }
+            })
+            .catch(() => {
+                if (!cancelled) setLoginCommand('');
+            });
+
+        // 标签来源是辅助信息：查不到（没转过、记录过期）就静默退化成纯文本
+        apiRequest(`/api/github/tag-source?namespace=${encodeURIComponent(namespace)}&repository=${encodeURIComponent(repoName)}`)
+            .then((response) => response.json())
+            .then((data) => {
+                if (!cancelled && data.success) {
+                    setTagSources(data.data.sources || {});
+                }
+            })
+            .catch(() => {
+                if (!cancelled) setTagSources(null);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen]);
+
+    // 默认不展示账号标识（@ 后的 AK）与登录密码，避免登录指令被旁人直接看到
+    const maskLoginCommand = (command) => command
+        .replace(/(@)(\S+)/, '$1****')
+        .replace(/(-p\s+)(\S+)/, '$1********');
+
+    const handleCopyLoginCommand = async () => {
+        if (!loginCommand) return;
+        try {
+            await navigator.clipboard.writeText(loginCommand);
+            setCopyStatus('__login__');
+            setTimeout(() => setCopyStatus(''), 2000);
+        } catch (error) {
+            console.error('复制登录指令失败:', error);
         }
-    }, [isOpen, defaultUsername]);
+    };
 
-    // 获取总数的函数
+    // 获取总数的函数。失败时返回 null（而不是 0）：0 表示"确实没有标签"，
+    // 两者在"删空一页后要不要回退"的判断里含义完全不同
     const fetchTotalCount = async (search = searchKey) => {
         try {
             const response = await apiRequest(
@@ -53,10 +118,10 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
                 setTotalPages(Math.ceil(total / pageSize));
                 return total;
             }
-            return 0;
+            return null;
         } catch (error) {
             console.error('获取总数失败:', error);
-            return 0;
+            return null;
         }
     };
 
@@ -83,6 +148,8 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
 
     useEffect(() => {
         if (isOpen && repoName) {
+            // 每次打开都从"未改动"重新算，避免上一次的删除把这次也标记成已改动
+            changedRef.current = false;
             const initData = async () => {
                 setLoading(true);
                 await fetchTotalCount();
@@ -97,6 +164,24 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
             fetchTags(currentPage);
         }
     }, [currentPage, pageSize]);
+
+    // 删除成功后：总数和页数都变了，得重新算一遍；如果这一页被删空了就回退一页，
+    // 否则用户会停在一片空列表上。页码真的变了就交给上面的取数 effect，不在这里重复请求
+    const refreshAfterDelete = async () => {
+        const total = await fetchTotalCount();
+        if (total === null) {
+            // 总数没拿到，至少把当前页刷新一下
+            await fetchTags(currentPage);
+            return;
+        }
+
+        const lastPage = Math.max(1, Math.ceil(total / pageSize));
+        if (currentPage > lastPage) {
+            setCurrentPage(lastPage);
+            return;
+        }
+        await fetchTags(currentPage);
+    };
 
     const formatSize = (size) => {
         if (typeof size === 'string') return size;
@@ -149,7 +234,8 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
             const data = await response.json();
 
             if (data.success) {
-                await fetchTags(currentPage);
+                changedRef.current = true;
+                await refreshAfterDelete();
             } else {
                 setError("删除标签失败：" + data.error);
             }
@@ -207,7 +293,7 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
         <>
             <Modal
                 isOpen={isOpen}
-                onClose={onClose}
+                onClose={handleClose}
                 title={`镜像标签列表 - ${namespace}/${repoName}`}
                 maxWidth="max-w-4xl"
                 maxHeight="max-h-[93vh]"
@@ -226,10 +312,69 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
                     <div>
                         <p className="text-sm text-yellow-600 font-bold mt-4">
                             <span className="font-semibold">💡</span> 请确保在首次使用前运行以下命令：
-                            <code className="font-mono text-yellow-700 dark:text-yellow-500">
-                                docker login {server} --username={username}
-                            </code><br/>
-                            <span className="font-semibold">🔑</span> 密码就是环境变量 HUAWEICLOUD_PASSWORD 的值
+                            {loginCommand ? (
+                                <span className="inline-flex items-center align-middle">
+                                    <code className="font-mono text-yellow-700 dark:text-yellow-500 break-all">
+                                        {showLoginCommand ? loginCommand : maskLoginCommand(loginCommand)}
+                                    </code>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowLoginCommand((prev) => !prev)}
+                                        className="group relative p-1 hover:bg-gray-100 rounded dark:hover:bg-gray-500"
+                                        title={showLoginCommand ? '隐藏登录指令' : '显示登录指令'}
+                                    >
+                                        {showLoginCommand ? (
+                                            <svg
+                                                className="w-5 h-5 text-gray-400 group-hover:text-gray-500 dark:text-gray-300 dark:group-hover:text-gray-400"
+                                                fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                                                      d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21"/>
+                                            </svg>
+                                        ) : (
+                                            <svg
+                                                className="w-5 h-5 text-gray-400 group-hover:text-gray-500 dark:text-gray-300 dark:group-hover:text-gray-400"
+                                                fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                                                      d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                                                      d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/>
+                                            </svg>
+                                        )}
+                                        <span
+                                            className="sr-only">{showLoginCommand ? '隐藏登录指令' : '显示登录指令'}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={handleCopyLoginCommand}
+                                        className="group relative p-1 hover:bg-gray-100 rounded dark:hover:bg-gray-500"
+                                        title="复制登录指令"
+                                    >
+                                        {copyStatus === '__login__' ? (
+                                            <svg
+                                                className="w-5 h-5 text-green-500 dark:text-green-400"
+                                                fill="none"
+                                                viewBox="0 0 24 24"
+                                                stroke="currentColor">
+                                                <path strokeLinecap="round" strokeLinejoin="round"
+                                                      strokeWidth={2}
+                                                      d="M5 13l4 4L19 7"/>
+                                            </svg>
+                                        ) : (
+                                            <svg
+                                                className="w-5 h-5 text-gray-400 group-hover:text-gray-500 dark:text-gray-300 dark:group-hover:text-gray-400"
+                                                fill="none"
+                                                viewBox="0 0 24 24" stroke="currentColor">
+                                                <path strokeLinecap="round" strokeLinejoin="round"
+                                                      strokeWidth={2}
+                                                      d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3"/>
+                                            </svg>
+                                        )}
+                                        <span className="sr-only">复制登录指令</span>
+                                    </button>
+                                </span>
+                            ) : (
+                                <span className="font-normal">正在获取登录指令...</span>
+                            )}
                         </p>
                         <div className="mb-4 flex justify-between items-center">
                             <div className="flex items-center space-x-4">
@@ -348,7 +493,34 @@ export default function TagListModal({isOpen, onClose, repoName, namespace, user
                                             <tr key={`${tag.Tag}-${index}`}
                                                 className="hover:bg-gray-50 dark:hover:bg-gray-700">
                                                 <td className="px-4 py-2 whitespace-nowrap text-sm text-blue-600 dark:text-blue-500">
-                                                    {tag.Tag}
+                                                    {(() => {
+                                                        const source = tagSources && tagSources[tag.Tag];
+                                                        const url = buildSourceUrl(source);
+                                                        // 源地址前缀 → 平台键（docker.io / ghcr.io），再取徽章配色
+                                                        const badge = source && SOURCE_PLATFORM_BADGES[source.split('/')[0]];
+                                                        return (
+                                                            <span className="inline-flex items-center gap-1.5">
+                                                                {badge && (
+                                                                    <span className={`px-1.5 py-0.5 text-[10px] rounded ${badge.className}`}>
+                                                                        {badge.label}
+                                                                    </span>
+                                                                )}
+                                                                {url ? (
+                                                                    <a href={url} target="_blank" rel="noreferrer"
+                                                                       className="hover:underline inline-flex items-center gap-0.5"
+                                                                       title={`来源：${source}`}>
+                                                                        {tag.Tag}
+                                                                        <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24"
+                                                                             stroke="currentColor">
+                                                                            <path strokeLinecap="round" strokeLinejoin="round"
+                                                                                  strokeWidth={2}
+                                                                                  d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/>
+                                                                        </svg>
+                                                                    </a>
+                                                                ) : tag.Tag}
+                                                            </span>
+                                                        );
+                                                    })()}
                                                 </td>
                                                 <td className="px-4 py-2 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
                                                     {formatSize(tag.size)}

@@ -1,5 +1,5 @@
 import {withAuth} from '@/utils/withAuth';
-import {createNamespace, setSwrRegion} from '@/utils/swr';
+import {createNamespace, ensureAgency, setSwrRegion} from '@/utils/swr';
 
 const handler = async (req, res) => {
     if (req.method !== 'POST') {
@@ -16,13 +16,15 @@ const handler = async (req, res) => {
     }
 
     // 从请求头获取region
-    const region = req.headers['x-region'] || 'cn-north-4';
+    const region = req.headers['x-region']; // 默认值由 withAuth 补齐
 
     try {
         // 设置SWR客户端的region
         if (region) {
             setSwrRegion(region);
         }
+        // 首次在某区域使用时需要先创建 SWR 服务内部委托（控制台会自动做，这里尽力而为）
+        await ensureAgency();
         const result = await createNamespace(namespace);
         res.status(200).json({
             success: true,

@@ -5,8 +5,6 @@ import {useRouter} from 'next/router';
 import {useTour} from '@/hooks/useTour';
 import withPageAuth from '@/utils/withPageAuth';
 import {APP_CONFIG} from '@/config/version';
-import FormModal from '@/components/FormModal';
-import {GITHUB_CONSTANTS} from '@/utils/constants';
 import {apiRequest} from '@/utils/api';
 
 function GithubConfigPage() {
@@ -20,10 +18,9 @@ function GithubConfigPage() {
     const [workflowContent, setWorkflowContent] = useState(null);
     const [creatingWorkflow, setCreatingWorkflow] = useState(false);
     const [isAuth, setIsAuth] = useState(false);
-    const [isAutoUpdateModalOpen, setIsAutoUpdateModalOpen] = useState(false);
-    const [autoUpdateRepo, setAutoUpdateRepo] = useState('');
-    const [configuringAutoUpdate, setConfiguringAutoUpdate] = useState(false);
-    const [modalError, setModalError] = useState(null);
+    const [autoUpdate, setAutoUpdate] = useState({
+        loading: true, configured: false, enabled: false, repo: null, busy: false, error: null
+    });
     const {startTour} = useTour('github-config');
 
     useEffect(() => {
@@ -34,8 +31,45 @@ function GithubConfigPage() {
     useEffect(() => {
         if (isAuth) {
             checkRepo();
+            loadAutoUpdate();
         }
     }, [isAuth]);
+
+    const loadAutoUpdate = async () => {
+        setAutoUpdate((s) => ({...s, loading: true, error: null}));
+        try {
+            const response = await apiRequest('/api/github/auto-update');
+            const data = await response.json();
+            if (data.success) {
+                setAutoUpdate((s) => ({...s, loading: false, ...data.data}));
+            } else {
+                setAutoUpdate((s) => ({...s, loading: false, error: data.message || '读取失败'}));
+            }
+        } catch (error) {
+            setAutoUpdate((s) => ({...s, loading: false, error: '读取自动更新状态失败'}));
+        }
+    };
+
+    const toggleAutoUpdate = async () => {
+        setAutoUpdate((s) => ({...s, busy: true, error: null}));
+        try {
+            const response = await apiRequest('/api/github/auto-update', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({enabled: !autoUpdate.enabled})
+            });
+            const data = await response.json();
+            if (data.success) {
+                setAutoUpdate((s) => ({...s, busy: false, ...data.data}));
+            } else {
+                setAutoUpdate((s) => ({...s, busy: false, error: data.message || '操作失败'}));
+            }
+        } catch (error) {
+            setAutoUpdate((s) => ({...s, busy: false, error: '操作失败'}));
+        }
+    };
 
     const checkRepo = async () => {
         setLoading(true);
@@ -124,76 +158,6 @@ function GithubConfigPage() {
         }
     };
 
-    const handleOpenAutoUpdateModal = () => {
-        const savedRepo = localStorage.getItem(GITHUB_CONSTANTS.VERCEL_REPO_NAME_KEY);
-        if (savedRepo) {
-            setAutoUpdateRepo(savedRepo);
-        }
-        setModalError(null);
-        setIsAutoUpdateModalOpen(true);
-    };
-
-    const handleCloseAutoUpdateModal = () => {
-        setIsAutoUpdateModalOpen(false);
-        setAutoUpdateRepo('');
-        setModalError(null);
-    };
-
-    // 自动更新工作流
-    const AUTO_UPDATE_WORKFLOW_FILE = '.github/workflows/auto-update.yml';
-
-    const handleConfigureAutoUpdate = async () => {
-        setConfiguringAutoUpdate(true);
-        setModalError(null);
-        try {
-            // 1. 先检查仓库是否存在
-            const repoResponse = await apiRequest(`/api/github/check-repo?repoName=${encodeURIComponent(autoUpdateRepo.trim())}`, {
-                method: 'GET',
-            });
-            const repoData = await repoResponse.json();
-
-            if (!repoData.success || !repoData.exists) {
-                setModalError(`仓库 ${autoUpdateRepo.trim()} 不存在，请确认仓库名称是否正确`);
-                return;
-            }
-
-            // 2. 检查工作流是否已配置
-            const workflowResponse = await apiRequest(`/api/github/check-workflow?repo=${encodeURIComponent(autoUpdateRepo.trim())}&workflowFile=${AUTO_UPDATE_WORKFLOW_FILE}`);
-            const workflowData = await workflowResponse.json();
-
-            if (workflowData.success && workflowData.exists) {
-                // 工作流已存在，直接保存并关闭
-                localStorage.setItem(GITHUB_CONSTANTS.VERCEL_REPO_NAME_KEY, autoUpdateRepo.trim());
-                handleCloseAutoUpdateModal();
-                return;
-            }
-
-            // 3. 配置自动更新工作流
-            const response = await apiRequest('/api/github/configure-auto-update', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    repoName: autoUpdateRepo.trim()
-                })
-            });
-
-            const data = await response.json();
-
-            if (data.success) {
-                localStorage.setItem(GITHUB_CONSTANTS.VERCEL_REPO_NAME_KEY, autoUpdateRepo.trim());
-                handleCloseAutoUpdateModal();
-            } else {
-                setModalError(data.message);
-            }
-        } catch (error) {
-            setModalError('配置自动更新失败');
-        } finally {
-            setConfiguringAutoUpdate(false);
-        }
-    };
-
     if (loading) {
         return (
             <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
@@ -269,13 +233,6 @@ function GithubConfigPage() {
                                 >
                                     查看中转仓库
                                 </a>
-                                <button
-                                    id="auto-update-button"
-                                    onClick={handleOpenAutoUpdateModal}
-                                    className="px-4 py-2 bg-blue-600 text-white rounded-md text-sm hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600 dark:text-white dark:hover:text-white"
-                                >
-                                    配置自动更新
-                                </button>
                             </div>
                         </div>
                     ) : (
@@ -299,15 +256,20 @@ function GithubConfigPage() {
                                 中转仓库工作流</h3>
                             {workflowExists ? (
                                 <div className="space-y-4">
-                                    <p className="text-sm text-gray-500 dark:text-gray-300">
-                                        工作流文件存在于 .github/workflows/docker-publish.yml
-                                    </p>
-                                    <div
-                                        className="bg-gray-100 dark:bg-gray-800 p-4 rounded-md border border-gray-200 dark:border-gray-300">
-                                        <pre className="text-sm overflow-x-auto text-gray-700 dark:text-white">
-                                            <code>{workflowContent}</code>
-                                        </pre>
-                                    </div>
+                                    {/* 文件内容很长，默认收起（原生 details，无状态管理）；展开后限高滚动，避免把下方区块顶出屏幕 */}
+                                    <details
+                                        className="bg-gray-100 dark:bg-gray-800 rounded-md border border-gray-200 dark:border-gray-300">
+                                        <summary
+                                            className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none hover:text-gray-800 dark:hover:text-gray-100">
+                                            工作流文件 .github/workflows/docker-publish.yml（点击展开/收起内容）
+                                        </summary>
+                                        <div className="px-4 pb-4">
+                                            <pre
+                                                className="text-sm overflow-auto max-h-96 text-gray-700 dark:text-white">
+                                                <code>{workflowContent}</code>
+                                            </pre>
+                                        </div>
+                                    </details>
                                 </div>
                             ) : (
                                 <div className="space-y-4">
@@ -326,58 +288,67 @@ function GithubConfigPage() {
                         </div>
                     )}
 
-                    <FormModal
-                        isOpen={isAutoUpdateModalOpen}
-                        onClose={handleCloseAutoUpdateModal}
-                        title="配置自动更新"
-                        isLoading={configuringAutoUpdate}
-                    >
-                        <form onSubmit={(e) => {
-                            e.preventDefault();
-                            handleConfigureAutoUpdate();
-                        }}>
-                            {modalError && (
-                                <div
-                                    className="mb-4 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-md">
-                                    <p className="text-sm">{modalError}</p>
+                    <div className="mt-8 space-y-4">
+                        <h3 className="text-lg font-medium dark:text-white">自动更新</h3>
+                        {autoUpdate.loading ? (
+                            <p className="text-sm text-gray-500 dark:text-gray-400">读取中...</p>
+                        ) : autoUpdate.error ? (
+                            <div
+                                className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-md">
+                                <p className="text-sm">{autoUpdate.error}</p>
+                            </div>
+                        ) : !autoUpdate.configured ? (
+                            <div
+                                className="bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-600 px-4 py-3 rounded-md">
+                                <p className="text-sm text-gray-600 dark:text-gray-300">
+                                    未检测到部署仓库配置（旧版部署）。重跑部署脚本（deploy.mjs）后，即可在这里开关自动更新。
+                                </p>
+                            </div>
+                        ) : (
+                            <div
+                                className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 rounded-md px-4 py-4">
+                                <div className="flex justify-between items-center gap-4 flex-wrap">
+                                    <div>
+                                        <p className="text-sm text-gray-800 dark:text-gray-200">
+                                            状态：
+                                            {autoUpdate.enabled
+                                                ? <span className="text-green-600 dark:text-green-400 font-medium">已开启</span>
+                                                : <span className="text-gray-500 dark:text-gray-400">未开启</span>}
+                                        </p>
+                                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 max-w-2xl">
+                                            开启后：上游发布新版本时，每 6 小时自动同步到你的部署仓库（{autoUpdate.repo}）
+                                            并触发重新部署（只同步已发布版本）。运行记录可在仓库 Actions 页查看，随时可再关闭。
+                                        </p>
+                                    </div>
+                                    <div className="flex items-center space-x-3 shrink-0">
+                                        <a
+                                            href={`https://github.com/${autoUpdate.repo}/actions/workflows/auto-update.yml`}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="text-sm text-blue-600 dark:text-blue-400 hover:underline"
+                                        >
+                                            运行记录 ↗
+                                        </a>
+                                        <button
+                                            onClick={toggleAutoUpdate}
+                                            disabled={autoUpdate.busy}
+                                            className={`px-3 py-1.5 rounded-md text-sm text-white disabled:opacity-50 ${
+                                                autoUpdate.enabled
+                                                    ? 'bg-gray-500 hover:bg-gray-600'
+                                                    : 'bg-blue-600 hover:bg-blue-700'
+                                            }`}
+                                        >
+                                            {autoUpdate.busy ? '处理中...' : (autoUpdate.enabled ? '关闭自动更新' : '开启自动更新')}
+                                        </button>
+                                    </div>
                                 </div>
-                            )}
-                            <div className="mb-4">
-                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-400 mb-2">
-                                    关联 Vercel 的私有仓库名
-                                </label>
-                                <input
-                                    type="text"
-                                    value={autoUpdateRepo}
-                                    onChange={(e) => setAutoUpdateRepo(e.target.value)}
-                                    className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500 dark:border-gray-600 dark:focus:ring-blue-600 dark:focus:border-blue-600 dark:bg-gray-700 dark:text-white"
-                                    placeholder="请输入你关联的 Vercel 私有仓库名，例如：pocker"
-                                    disabled={configuringAutoUpdate}
-                                />
                             </div>
-                            <div className="flex justify-end space-x-3">
-                                <button
-                                    type="button"
-                                    onClick={handleCloseAutoUpdateModal}
-                                    className="px-4 py-2 border border-gray-300 rounded-md text-sm hover:bg-gray-50 dark:hover:bg-gray-600 dark:border-gray-600 dark:text-white dark:hover:text-white"
-                                    disabled={configuringAutoUpdate}
-                                >
-                                    取消
-                                </button>
-                                <button
-                                    type="submit"
-                                    className="px-4 py-2 bg-blue-600 text-white rounded-md text-sm hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600 disabled:bg-blue-400 dark:disabled:bg-blue-500 dark:text-white"
-                                    disabled={!autoUpdateRepo.trim() || configuringAutoUpdate}
-                                >
-                                    {configuringAutoUpdate ? '配置中...' : '确认'}
-                                </button>
-                            </div>
-                        </form>
-                    </FormModal>
+                        )}
+                    </div>
                 </div>
             </div>
         </div>
     );
 }
 
-export default withPageAuth(GithubConfigPage); 
+export default withPageAuth(GithubConfigPage);
